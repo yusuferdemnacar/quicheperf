@@ -7,10 +7,10 @@
 #   - Adds the proxy-client role, which waits for the access interfaces to carry an IPv4 address, resolves interface name globs, and routes the configured prefixes into the TUN.
 #   - Takes its settings from environment variables instead of docker run flags.
 #   - Makes every step idempotent.
-#   - Finds the egress interface from the default route instead of with jq.
 #   - Sets net.ipv4.ip_forward instead of exiting when it is 0.
 #   - Gives the TUN a /24 instead of 11.0.0.1/32.
-#   - Drops the rp_filter check and the packet flow comment block.
+#   - Drops the egress interface lookup, the rp_filter check, the NAT with its return routing, the forwarding rules, and the packet flow comment block.
+#   - Passes --bind false to the proxy server.
 #   - Passes --mp true and the scheduler from SCHEDULER_ARGS.
 #   - Repeats -c once per interface on the proxy client.
 #   - Passes --telemetry-listen and --path-log to the proxy server when TELEMETRY_LISTEN and PATH_LOG are set, and one --status per entry of PATH_STATUSES to the proxy client.
@@ -35,19 +35,11 @@ die() {
     exit 1
 }
 
+# Helper locals carry an underscore prefix, since POSIX sh has no function scope.
 write_sysctl() {
     _path="/proc/sys/$1"
     [ -w "$_path" ] || die "$_path is not writable, the container needs privileged: true"
     printf '%s\n' "$2" > "$_path"
-}
-
-# Helper locals carry an underscore prefix, since POSIX sh has no function scope.
-ipt_ensure() {
-    _table="$1"
-    shift
-    _chain="$1"
-    shift
-    iptables -t "$_table" -C "$_chain" "$@" 2>/dev/null || iptables -t "$_table" -A "$_chain" "$@"
 }
 
 setup_tun() {
@@ -82,25 +74,10 @@ await_interface() {
 run_proxy_server() {
     listen_addr="${LISTEN_ADDR:-0.0.0.0:8000}"
     tun_addr="${TUN_ADDR:-11.0.0.1/24}"
-    mark="${RETURN_MARK:-2}"
-    table="${RETURN_TABLE:-100}"
-    egress_if="${EGRESS_IF:-$(ip -o route show default | awk '{print $5; exit}')}"
-    [ -n "$egress_if" ] || die "no default route, set EGRESS_IF"
 
     setup_tun "$tun_addr"
+    # The far end needs a route back to the TUN's subnet through this pod.
     write_sysctl net/ipv4/ip_forward 1
-
-    ipt_ensure nat POSTROUTING -o "$egress_if" -j MASQUERADE
-    ipt_ensure filter FORWARD -i "$TUN_NAME" -o "$egress_if" -j ACCEPT
-    ipt_ensure filter FORWARD -i "$egress_if" -o "$TUN_NAME" -j ACCEPT
-
-    # The reply to a tunnelled flow arrives on the egress interface addressed to this pod, with nothing in the packet tying it back to the TUN.
-    # Connections entering on the TUN carry a connmark, the reply restores that connmark as an fwmark, and the fwmark rule routes the reply back into the TUN.
-    ipt_ensure mangle PREROUTING -i "$TUN_NAME" -j CONNMARK --set-mark "$mark"
-    ipt_ensure mangle PREROUTING -i "$egress_if" -m connmark --mark "$mark" -j CONNMARK --restore-mark
-
-    ip rule show | grep -q "lookup $table" || ip rule add fwmark "$mark" lookup "$table"
-    ip route replace default dev "$TUN_NAME" table "$table"
 
     telemetry_args=""
     if [ -n "${TELEMETRY_LISTEN:-}" ]; then
@@ -114,8 +91,9 @@ run_proxy_server() {
         log "path log to $PATH_LOG"
     fi
 
-    log "proxy-server on $listen_addr, egress $egress_if, scheduler $SCHEDULER_ARGS"
-    exec quicheperf -l "$listen_addr" --mp true $SCHEDULER_ARGS $EXTRA_ARGS $telemetry_args \
+    log "proxy-server on $listen_addr, scheduler $SCHEDULER_ARGS"
+    # Paths can arrive on interfaces other than the one holding the listen address.
+    exec quicheperf -l "$listen_addr" --bind false --mp true $SCHEDULER_ARGS $EXTRA_ARGS $telemetry_args \
         proxy-server --tun "$TUN_NAME" --flow-handler "$FLOW_HANDLER" $path_log_args
 }
 
