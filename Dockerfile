@@ -28,7 +28,9 @@ ARG QUICHEPERF_REVISION=unknown
 ARG PROTOTYPE=true
 
 LABEL org.opencontainers.image.title="quicheperf" \
-      org.opencontainers.image.description="quicheperf for the 5G testbed's MPQUIC proxy pair, built from the fork's testbed branch: a fixed offered rate (--bitrate), a QUIC packet size cap (--max-udp-payload), the proxy-server's per-path log (--path-log), path statuses from the proxy-client (--status) and the RIC radio feed receiver (--telemetry-listen). One image serves the qp-server, proxy-server and proxy-client roles." \
+      org.opencontainers.image.description="quicheperf for the 5G testbed's MPQUIC proxy pair, built from the fork's testbed branch: a fixed offered rate (--bitrate), a QUIC packet size cap (--max-udp-payload), the proxy-server's per-path log (--path-log), path statuses from the proxy-client (--status), the RIC radio feed receiver (--telemetry-listen) and the quiche fork's DATAGRAM frame schedulers (--fscheduler dgrampath-<pid>, redundantdgram, duplicatedgram). \
+The proxy-server forwards tunnelled packets without NAT, so the far end needs a route to the TUN's subnet through the proxy-server. \
+One image serves the client, qp-server, proxy-server and proxy-client roles." \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.revision="${QUICHEPERF_REVISION}" \
       org.opencontainers.image.source="https://github.com/yusuferdemnacar/quicheperf" \
