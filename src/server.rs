@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use quiche::ConnectionId;
 
-type ClientId = u64;
+pub type ClientId = u64;
 
 #[derive(Debug)]
 pub enum ServerError {
@@ -39,6 +39,8 @@ pub struct Client {
     max_datagram_size: usize,
     max_send_burst: usize,
     path_log: Option<Rc<PathLog>>,
+    /// Packets for this client that the proxy dropped instead of queueing.
+    pub dropped: u64,
 }
 
 impl Client {
@@ -180,7 +182,7 @@ impl Client {
 }
 
 type ClientIdMap = HashMap<ConnectionId<'static>, ClientId>;
-type ClientMap = HashMap<ClientId, Client>;
+pub type ClientMap = HashMap<ClientId, Client>;
 
 pub struct Server {
     password: Option<String>,
@@ -469,6 +471,7 @@ impl Server {
                 max_datagram_size: MAX_DATAGRAM_SIZE,
                 max_send_burst: MAX_BUF_SIZE,
                 path_log: self.path_log.clone(),
+                dropped: 0,
             };
 
             self.clients.insert(client_id, client);
