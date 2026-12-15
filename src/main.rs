@@ -1120,17 +1120,17 @@ fn proxy_server(
                         }
                         server::ServerError::Unexpected(e) => {
                             warn!("{}", e);
-                            continue;
                         }
                     }
                 }
-
-                for (_, client) in server.clients.iter_mut() {
-                    proxy
-                        .forward_conn_to_tun(&mut client.conn)
-                        .map_err(ServerError::FatalSocket)?;
-                }
             }
+        }
+
+        // In every round, since packets held for reordering come due without an event.
+        for (_, client) in server.clients.iter_mut() {
+            proxy
+                .forward_conn_to_tun(&mut client.conn)
+                .map_err(ServerError::FatalSocket)?;
         }
 
         // If the proxy wasn't drained, no further proxy READABLE events are raised.
