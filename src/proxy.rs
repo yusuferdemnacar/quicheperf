@@ -10,7 +10,7 @@ use std::{
 use etherparse::PacketHeaders;
 use riptun::{Queue, Tun};
 
-use crate::cli::FlowHandlerOpts;
+use crate::{cli::FlowHandlerOpts, routes::Routes, server::ClientMap};
 
 pub const ALPN: [&[u8]; 2] = [b"quicheproxy", b"quicheproxy-00"];
 
@@ -30,6 +30,9 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// As many packets as a send queue holds by default, so that one batch fits an idle client's queue.
+    const MAX_BATCH: usize = 100;
+
     pub fn new(name: String, flow_handler_opts: FlowHandlerOpts) -> Result<Proxy, String> {
         let mut tun =
             Tun::new(&name, 1).map_err(|e| format!("Failed creating tun {}: {}", name, e))?;
@@ -95,80 +98,123 @@ impl Proxy {
                 return false;
             }
 
-            // TODO: use read_vectored?
-            let read = match self.queue.recv(&mut buf[8..]) {
-                Ok(0) => {
-                    trace!("Read 0B from tun");
-                    break;
-                }
-                Ok(read) => read + 8,
-                // If its a WouldBlock simply short circuit, and re-poll the Queues.
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    trace!("Read WouldBlock from tun");
-                    break;
-                }
-                Err(err) => {
-                    // If we error simply log the issue, and continue on business as usual.
-                    error!("Reading from tun: {}", err);
-                    break;
-                }
+            let Some(len) = self.read_packet(&mut buf) else {
+                return true;
             };
+            self.send_packet(&mut buf[..len], conn);
+        }
+    }
 
-            let flow_id = map_packet_to_flow(&buf[8..read]).unwrap_or_else(|e| {
-                warn!("Failed parsing packet: {}", e);
-                None
-            });
-
-            let fh = if let Some(flow_id) = flow_id {
-                match self.flows.get_mut(&flow_id) {
-                    Some(v) => Some(v),
-                    None => {
-                        // New flow
-                        let fh = self.new_flow_handler();
-                        self.flows.insert(flow_id, fh);
-                        self.flows.get_mut(&flow_id)
-                    }
-                }
-            } else {
-                None
+    /// Reads packets from the tun interface and queues each for the client it is addressed to.
+    /// Drops a packet if that client's queue is full, or if no client has the address.
+    /// Returns `true` once the tun queue is drained.
+    /// Returns `false` after `MAX_BATCH` packets, so that the caller gets to send in between.
+    pub fn forward_tun_to_clients(&mut self, clients: &mut ClientMap, routes: &Routes) -> bool {
+        let mut buf: [u8; 1500] = [0x00; 1500];
+        for _ in 0..Self::MAX_BATCH {
+            let Some(len) = self.read_packet(&mut buf) else {
+                return true;
             };
-
-            // Write packet id
-            let packet_id = match fh {
-                Some(ref fh) => &fh.next_send_id().to_le_bytes(),
-                None => &[0; 8],
+            let client_id = routes.lookup(&buf[8..len]);
+            let Some(client) = client_id.and_then(|id| clients.get_mut(&id)) else {
+                debug!("Dropped a packet from tun, no client has its destination address");
+                continue;
             };
-            buf[..8].copy_from_slice(packet_id);
-
-            debug!(
-                "Consumed from tun, sending {:?}-{} with {}B, max={:?}B",
-                flow_id,
-                u64::from_le_bytes(*packet_id),
-                read,
-                conn.dgram_max_writable_len()
-            );
-            if let Err(e) = conn.dgram_send_to_flow(&buf[..read], flow_id.unwrap_or(FlowId(0)).0) {
-                match e {
-                    quiche::Error::Done => (),
-                    quiche::Error::BufferTooShort => error!("Trying dgram_send but {}", e),
-                    quiche::Error::InvalidState => error!("Trying dgram_send but {}", e),
-                    _ => panic!("Unexpected dgram error: {}", e),
-                }
-            } else if let Some(fh) = fh {
-                fh.incr_send_id();
+            if !self.send_packet(&mut buf[..len], &mut client.conn) {
+                client.dropped += 1;
             }
         }
 
+        false
+    }
+
+    /// Reads one packet from the tun interface into `buf`, leaving 8 bytes for its id in front.
+    /// Returns the length with these 8 bytes, or `None` if no packet waits.
+    fn read_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+        // TODO: use read_vectored?
+        match self.queue.recv(&mut buf[8..]) {
+            Ok(0) => {
+                trace!("Read 0B from tun");
+                None
+            }
+            Ok(read) => Some(read + 8),
+            // If its a WouldBlock simply short circuit, and re-poll the Queues.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                trace!("Read WouldBlock from tun");
+                None
+            }
+            Err(err) => {
+                // If we error simply log the issue, and continue on business as usual.
+                error!("Reading from tun: {}", err);
+                None
+            }
+        }
+    }
+
+    /// Writes the packet id into the first 8 bytes of `buf` and queues it as a datagram.
+    /// Returns `false` if the packet was dropped, as when the connection's queue is full.
+    fn send_packet(&mut self, buf: &mut [u8], conn: &mut quiche::Connection) -> bool {
+        let flow_id = map_packet_to_flow(&buf[8..]).unwrap_or_else(|e| {
+            warn!("Failed parsing packet: {}", e);
+            None
+        });
+
+        let fh = if let Some(flow_id) = flow_id {
+            match self.flows.get_mut(&flow_id) {
+                Some(v) => Some(v),
+                None => {
+                    // New flow
+                    let fh = self.new_flow_handler();
+                    self.flows.insert(flow_id, fh);
+                    self.flows.get_mut(&flow_id)
+                }
+            }
+        } else {
+            None
+        };
+
+        // Write packet id
+        let packet_id = match fh {
+            Some(ref fh) => &fh.next_send_id().to_le_bytes(),
+            None => &[0; 8],
+        };
+        buf[..8].copy_from_slice(packet_id);
+
+        debug!(
+            "Consumed from tun, sending {:?}-{} with {}B, max={:?}B",
+            flow_id,
+            u64::from_le_bytes(*packet_id),
+            buf.len(),
+            conn.dgram_max_writable_len()
+        );
+        if let Err(e) = conn.dgram_send_to_flow(buf, flow_id.unwrap_or(FlowId(0)).0) {
+            match e {
+                quiche::Error::Done => debug!("Dropped {:?}, the send queue is full", flow_id),
+                quiche::Error::BufferTooShort => error!("Trying dgram_send but {}", e),
+                quiche::Error::InvalidState => error!("Trying dgram_send but {}", e),
+                _ => panic!("Unexpected dgram error: {}", e),
+            }
+            return false;
+        }
+        if let Some(fh) = fh {
+            fh.incr_send_id();
+        }
         true
     }
 
-    /// Process received datagrams and write them to the tun interface
-    pub fn forward_conn_to_tun(&mut self, conn: &mut quiche::Connection) -> Result<(), String> {
+    /// Process received datagrams and write them to the tun interface.
+    /// Calls `on_packet` with each packet first.
+    pub fn forward_conn_to_tun(
+        &mut self,
+        conn: &mut quiche::Connection,
+        mut on_packet: impl FnMut(&[u8]),
+    ) -> Result<(), String> {
         let now = Instant::now();
 
         while let Ok(data) = conn.dgram_recv_vec() {
             let packet_id = u64::from_le_bytes(data[..8].try_into().unwrap());
             let packet = &data[8..];
+            on_packet(packet);
 
             let flow_id = map_packet_to_flow(packet).unwrap_or_else(|e| {
                 warn!("Failed parsing packet: {}", e);
