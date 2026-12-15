@@ -14,12 +14,14 @@ use log::{info, warn};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::server::Client;
+
 const PATH_LOG_HEADING: &str = "Path Log Options";
 
 /// The proxy-server's flags for the path log, flattened into its subcommand.
 #[derive(Args, Debug, Clone)]
 pub struct PathLogArgs {
-    /// Append every path's statistics and every path event to this file as JSON lines. Absent leaves the log off.
+    /// Append every path's statistics, every client's count of dropped packets and every path event to this file as JSON lines. Absent leaves the log off.
     #[arg(long = "path-log", help_heading = PATH_LOG_HEADING)]
     pub file: Option<PathBuf>,
 
@@ -79,21 +81,23 @@ impl PathLog {
             .saturating_duration_since(Instant::now())
     }
 
-    /// Writes one line per connection, holding all its paths, if a sample is due.
-    pub fn sample<'a>(&self, conns: impl Iterator<Item = &'a quiche::Connection>) {
+    /// Writes one line per client, holding all its paths and its count of dropped packets, if a sample is due.
+    pub fn sample<'a>(&self, clients: impl Iterator<Item = &'a Client>) {
         let now = Instant::now();
         if now < self.next_sample.get() {
             return;
         }
         self.next_sample
             .set(next_sample(self.next_sample.get(), now, self.interval));
-        for conn in conns {
-            let paths: Vec<Value> = conn
+        for client in clients {
+            let paths: Vec<Value> = client
+                .conn
                 .path_stats()
                 .enumerate()
                 .map(|(index, stats)| path_fields(index, &stats))
                 .collect();
-            self.write("sample", conn, json!({ "paths": paths }));
+            let fields = json!({ "paths": paths, "dropped": client.dropped });
+            self.write("sample", &client.conn, fields);
         }
     }
 

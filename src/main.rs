@@ -34,6 +34,7 @@ mod common;
 mod pathlog;
 mod perf;
 mod proxy;
+mod routes;
 mod server;
 mod socket;
 mod telemetry;
@@ -970,7 +971,7 @@ fn proxy_client(
             }
         }
 
-        // See proxy_server()
+        // Packets left in the tun interface raise no new event, so read them here.
         if !proxy_tun_checked && !proxy_tun_drained && client.conn.is_established() {
             proxy_tun_drained = proxy_client.forward_tun_to_conn(&mut client.conn);
         }
@@ -1000,7 +1001,7 @@ fn proxy_client(
 
         if alpn_negotiated {
             proxy_client
-                .forward_conn_to_tun(&mut client.conn)
+                .forward_conn_to_tun(&mut client.conn, |_| {})
                 .map_err(ClientError::IOFail)?;
         }
 
@@ -1038,6 +1039,7 @@ fn proxy_server(
     let mut proxy_tun_drained = false;
     let mut proxy = proxy::Proxy::new(tun, flow_handler).map_err(ServerError::Unexpected)?;
     proxy.register(proxy_token, &mut poll);
+    let mut routes = routes::Routes::default();
 
     loop {
         if terminate.load(Ordering::SeqCst) {
@@ -1057,14 +1059,13 @@ fn proxy_server(
             .filter_map(|c| c.conn.timeout())
             .min();
         let ui_timeout = ui.timeout();
-        let proxy_timeout = if let Some(c) = server.clients.values().next() {
-            if c.conn.is_dgram_send_queue_full() {
-                Duration::MAX
-            } else {
-                proxy.timeout()
-            }
-        } else {
+        // Packets left in the tun interface raise no new event, so don't wait for one.
+        let proxy_timeout = if !proxy_tun_drained {
+            Duration::ZERO
+        } else if server.clients.is_empty() {
             Duration::MAX
+        } else {
+            proxy.timeout()
         };
 
         let path_log_timeout = path_log.as_ref().map_or(Duration::MAX, |log| log.timeout());
@@ -1073,11 +1074,6 @@ fn proxy_server(
             min(conn_timeout.unwrap_or(max_timeout), ui_timeout),
             min(proxy_timeout, path_log_timeout),
         ));
-        let wait_for_conn_timeout = if let Some(t) = conn_timeout {
-            t <= ui_timeout && t <= proxy_timeout && t <= path_log_timeout
-        } else {
-            false
-        };
 
         let poll_start = std::time::Instant::now();
         if let Err(e) = poll.poll(&mut events, timeout) {
@@ -1086,16 +1082,7 @@ fn proxy_server(
             }
         }
         let poll_duration = poll_start.elapsed();
-        let conn_timeout_expired = events.is_empty()
-            && timeout
-                .is_some_and(|t| t.saturating_sub(poll_duration) == std::time::Duration::ZERO)
-            && wait_for_conn_timeout;
-        if conn_timeout_expired {
-            server
-                .clients
-                .values_mut()
-                .for_each(|c| c.conn.on_timeout());
-        }
+        let conn_timeout_expired = conn_timeout.is_some_and(|t| t <= poll_duration);
 
         log::trace!(
             "timeout {:?}: slept {}, conn_expired={}, events={}, ui={}, proxy={}",
@@ -1107,17 +1094,10 @@ fn proxy_server(
             common::duration_as_millis(proxy_timeout)
         );
 
-        let mut proxy_tun_checked = false;
         for event in events.iter() {
             let token = event.token().into();
             if token == proxy_token {
-                // TODO: sent the packet to the first client, improve this
-                for (_, client) in server.clients.iter_mut() {
-                    if client.conn.is_established() {
-                        proxy_tun_drained = proxy.forward_tun_to_conn(&mut client.conn);
-                        proxy_tun_checked = true;
-                    }
-                }
+                proxy_tun_drained = false;
             } else {
                 // Writable mio notifications disabled for now
                 // if event.is_writable() {
@@ -1131,36 +1111,35 @@ fn proxy_server(
                         }
                         server::ServerError::Unexpected(e) => {
                             warn!("{}", e);
-                            continue;
                         }
                     }
-                }
-
-                for (_, client) in server.clients.iter_mut() {
-                    proxy
-                        .forward_conn_to_tun(&mut client.conn)
-                        .map_err(ServerError::FatalSocket)?;
                 }
             }
         }
 
-        // If the proxy wasn't drained, no further proxy READABLE events are raised.
-        // We therefore not to "manually" read from the interface. Only do this if
-        // we not already read from the interface in the preceding loop.
-        // Could also be moved after server.send() since this might have made space
-        // for more datagrams.
-        if !proxy_tun_checked && !proxy_tun_drained {
-            for (_, client) in server.clients.iter_mut() {
-                if client.conn.is_established() {
-                    proxy_tun_drained = proxy.forward_tun_to_conn(&mut client.conn);
-                }
-            }
+        // In every round, since packets held for reordering come due without an event.
+        for (id, client) in server.clients.iter_mut() {
+            proxy
+                .forward_conn_to_tun(&mut client.conn, |packet| routes.learn(packet, *id))
+                .map_err(ServerError::FatalSocket)?;
+        }
+
+        // After the events, since an ACK among them can stop a timer.
+        if conn_timeout_expired {
+            server
+                .clients
+                .values_mut()
+                .for_each(|c| c.conn.on_timeout());
+        }
+
+        if !proxy_tun_drained {
+            proxy_tun_drained = proxy.forward_tun_to_clients(&mut server.clients, &routes);
         }
 
         server.send()?;
 
         if let Some(log) = &path_log {
-            log.sample(server.clients.values().map(|c| &c.conn));
+            log.sample(server.clients.values());
         }
 
         if let Some((key, client)) = server.clients.iter().next() {
@@ -1172,6 +1151,9 @@ fn proxy_server(
         }
 
         let client_collected = server.garbage_collect();
+        if client_collected {
+            routes.retain(|id| server.clients.contains_key(&id));
+        }
         if oneshot && client_collected {
             info!("oneshot mode, exit");
             // Sleep until all qlog events have been written to disk

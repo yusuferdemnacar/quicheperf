@@ -967,6 +967,7 @@ fn send_frame_scheduler(
     // iterate over paths in RR fashion until none have packets to send
     // let mut paths = conn.get_all_usable_paths();
     // while let Some((pid, local_addr, recv_addr)) = paths.pop_front() {
+    let mut done_pid = None;
     while let Ok((pid, local_addr, recv_addr)) = conn.frame_scheduler_send_path_id() {
         let socket = {
             let token = src_addr_tokens[&local_addr];
@@ -1004,11 +1005,17 @@ fn send_frame_scheduler(
             Ok(v) => v,
             Err(quiche::Error::Done) => {
                 trace!("frame_scheduler_send({pid}) -> Done");
+                // quiche keeps picking a path that can't finish its handshake or its probe.
+                if done_pid == Some(pid) {
+                    break;
+                }
+                done_pid = Some(pid);
                 continue;
                 // break;
             }
             Err(e) => return Err(format!("Failed frame_scheduler_send with error {e:?}")),
         };
+        done_pid = None;
 
         socket.buf_advance(written, &send_info, max_datagram_size);
         trace!(
