@@ -26,8 +26,8 @@ mio = { version = "0.8", features = ["net", "os-poll"] }
 url = "1"
 log = "0.4"
 ring = "0.16"
-quiche = { git = "https://github.com/yusuferdemnacar/quiche", rev = "aa1f9c171bc831b71cef7722d92debbfb7d41d1f", default-features = false, features = ["boringssl-vendored"] }
-qlog = { git = "https://github.com/yusuferdemnacar/quiche", rev = "aa1f9c171bc831b71cef7722d92debbfb7d41d1f" }
+quiche = { git = "https://github.com/yusuferdemnacar/quiche", rev = "0aa824200fb8539c2ac0cc779db7b2f023767cd1", default-features = false, features = ["boringssl-vendored"] }
+qlog = { git = "https://github.com/yusuferdemnacar/quiche", rev = "0aa824200fb8539c2ac0cc779db7b2f023767cd1" }
 libc = "0.2"
 nix = { version = "0.27.1", features = ["uio", "net", "socket"] }
 slab = "0.4"
